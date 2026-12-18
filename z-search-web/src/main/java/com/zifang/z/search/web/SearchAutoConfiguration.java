@@ -1,6 +1,7 @@
 package com.zifang.z.search.web;
 
 import com.zifang.z.search.core.SearchEngine;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -11,6 +12,7 @@ import java.nio.file.Path;
 
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(SearchProperties.class)
+@ConditionalOnProperty(prefix = "z-search", name = "enabled", havingValue = "true", matchIfMissing = true)
 @Import({SearchRestController.class, ConsoleController.class, SearchExceptionHandler.class})
 public class SearchAutoConfiguration {
 

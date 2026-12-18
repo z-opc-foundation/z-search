@@ -7,6 +7,7 @@ public class SearchProperties {
     private String dataDir = System.getProperty("user.home") + "/.z-search/data";
     private String apiKey = "";
     private boolean consoleEnabled = true;
+    private boolean enabled = true;
 
     public String getDataDir() {
         return dataDir;
@@ -30,5 +31,13 @@ public class SearchProperties {
 
     public void setConsoleEnabled(boolean consoleEnabled) {
         this.consoleEnabled = consoleEnabled;
+    }
+
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    public void setEnabled(boolean enabled) {
+        this.enabled = enabled;
     }
 }
