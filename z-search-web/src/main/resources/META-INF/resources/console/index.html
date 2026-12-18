@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>z-search Console</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">Z</span><span>z-search</span><small>Console</small></div>
+  <div class="conn">
+    <input id="apiKey" type="password" placeholder="API Key（可选，仅存于本会话）" autocomplete="off">
+    <button id="saveKey" class="btn ghost">应用</button>
+  </div>
+</header>
+<nav class="tabs">
+  <button class="tab active" data-tab="overview">概览</button>
+  <button class="tab" data-tab="search">检索</button>
+  <button class="tab" data-tab="docs">文档</button>
+  <button class="tab" data-tab="indices">索引</button>
+</nav>
+<main>
+  <section id="tab-overview" class="panel active">
+    <div class="row between">
+      <h2>集群概览</h2>
+      <button class="btn" id="ovRefresh">刷新</button>
+    </div>
+    <div class="cards" id="ovCards"></div>
+    <h3>索引列表</h3>
+    <div class="table-wrap"><table id="ovTable"><thead><tr>
+      <th>health</th><th>status</th><th>index</th><th>pri</th><th>rep</th><th>docs</th><th>deleted</th><th>size</th><th>fields</th><th>terms</th>
+    </tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section id="tab-search" class="panel">
+    <h2>检索</h2>
+    <div class="form-grid">
+      <label>索引
+        <input id="searchIndex" value="*" placeholder="articles 或 * 或 别名">
+      </label>
+      <label>q（query_string，可选）
+        <input id="searchQ" placeholder="title:quick AND category:books">
+      </label>
+    </div>
+    <label class="block">请求体 JSON
+      <textarea id="searchBody" rows="10" spellcheck="false">{
+  "query": { "match_all": {} },
+  "size": 10
+}</textarea>
+    </label>
+    <div class="row">
+      <button class="btn primary" id="btnSearch">执行检索</button>
+      <span class="meta" id="searchMeta"></span>
+    </div>
+    <div id="searchHits" class="hits"></div>
+    <details class="raw"><summary>原始响应</summary><pre id="searchRaw"></pre></details>
+  </section>
+
+  <section id="tab-docs" class="panel">
+    <h2>文档</h2>
+    <div class="form-grid">
+      <label>索引 <input id="docIndex" placeholder="articles"></label>
+      <label>文档 ID <input id="docId" placeholder="1"></label>
+    </div>
+    <label class="block">文档 JSON
+      <textarea id="docBody" rows="10" spellcheck="false">{
+  "title": "Quick brown fox",
+  "content": "上海是中国最大的城市"
+}</textarea>
+    </label>
+    <div class="row">
+      <button class="btn primary" id="btnDocPut">PUT 写入</button>
+      <button class="btn" id="btnDocPost">POST 自动 ID</button>
+      <button class="btn" id="btnDocGet">GET 读取</button>
+      <button class="btn danger" id="btnDocDelete">DELETE 删除</button>
+    </div>
+    <pre id="docOut" class="out"></pre>
+  </section>
+
+  <section id="tab-indices" class="panel">
+    <h2>索引管理</h2>
+    <div class="form-grid">
+      <label>索引名 <input id="idxName" placeholder="articles"></label>
+      <label>操作字段（mapping 查看用，可选） <input id="idxField" placeholder="title"></label>
+    </div>
+    <label class="block">创建请求体 JSON（settings / mappings，可为空对象）
+      <textarea id="idxBody" rows="12" spellcheck="false">{
+  "settings": { "number_of_shards": 1 },
+  "mappings": {
+    "properties": {
+      "title": { "type": "text", "fields": { "keyword": { "type": "keyword" } } },
+      "content": { "type": "text", "analyzer": "chinese" },
+      "price": { "type": "double" },
+      "published": { "type": "date" },
+      "category": { "type": "keyword" }
+    }
+  }
+}</textarea>
+    </label>
+    <div class="row">
+      <button class="btn primary" id="btnIdxCreate">创建索引</button>
+      <button class="btn" id="btnIdxMapping">查看 mapping</button>
+      <button class="btn" id="btnIdxSettings">查看 settings</button>
+      <button class="btn danger" id="btnIdxDelete">删除索引</button>
+    </div>
+    <pre id="idxOut" class="out"></pre>
+  </section>
+</main>
+<footer class="statusbar"><span id="status">就绪</span></footer>
+<script src="app.js"></script>
+</body>
+</html>

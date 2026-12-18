@@ -11,7 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-@RestControllerAdvice
+@RestControllerAdvice(basePackages = "com.zifang.z.search.web")
 public class SearchExceptionHandler {
 
     @ExceptionHandler(SearchException.class)

@@ -7,6 +7,10 @@ import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.web.method.HandlerTypePredicate;
+import org.springframework.web.servlet.config.annotation.PathMatchConfigurer;
+import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 import java.nio.file.Path;
 
@@ -20,6 +24,44 @@ public class SearchAutoConfiguration {
     public SearchEngine searchEngine(SearchProperties props) {
         Path dir = Path.of(props.getDataDir()).toAbsolutePath().normalize();
         return new SearchEngine(dir);
+    }
+
+    @Bean
+    public WebMvcConfigurer zSearchWebMvcConfigurer(SearchProperties props) {
+        return new WebMvcConfigurer() {
+            @Override
+            public void configurePathMatch(PathMatchConfigurer configurer) {
+                String base = normalizeBasePath(props.getBasePath());
+                if (!base.isEmpty()) {
+                    configurer.addPathPrefix(base, HandlerTypePredicate
+                            .forAssignableType(SearchRestController.class)
+                            .or(HandlerTypePredicate.forAssignableType(ConsoleController.class)));
+                }
+            }
+
+            @Override
+            public void addResourceHandlers(ResourceHandlerRegistry registry) {
+                String base = normalizeBasePath(props.getBasePath());
+                if (!base.isEmpty() && props.isConsoleEnabled()) {
+                    registry.addResourceHandler(base + "/console/**")
+                            .addResourceLocations("classpath:/META-INF/resources/console/");
+                }
+            }
+        };
+    }
+
+    private static String normalizeBasePath(String basePath) {
+        if (basePath == null) {
+            return "";
+        }
+        String p = basePath.trim();
+        while (p.endsWith("/")) {
+            p = p.substring(0, p.length() - 1);
+        }
+        if (!p.isEmpty() && !p.startsWith("/")) {
+            p = "/" + p;
+        }
+        return p;
     }
 
     @Bean

@@ -34,7 +34,7 @@ public class SearchRestController {
 
     // ---------------- cluster / cat ----------------
 
-    @GetMapping("/")
+    @GetMapping({"", "/"})
     public Map<String, Object> info() {
         return engine.info();
     }

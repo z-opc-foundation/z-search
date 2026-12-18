@@ -8,6 +8,8 @@ public class SearchProperties {
     private String apiKey = "";
     private boolean consoleEnabled = true;
     private boolean enabled = true;
+    /** 嵌入宿主时的统一路径前缀（如 /api/search）；独立运行留空。 */
+    private String basePath = "";
 
     public String getDataDir() {
         return dataDir;
@@ -31,6 +33,14 @@ public class SearchProperties {
 
     public void setConsoleEnabled(boolean consoleEnabled) {
         this.consoleEnabled = consoleEnabled;
+    }
+
+    public String getBasePath() {
+        return basePath;
+    }
+
+    public void setBasePath(String basePath) {
+        this.basePath = basePath;
     }
 
     public boolean isEnabled() {

@@ -9,8 +9,22 @@ import java.net.URI;
 
 @RestController
 public class ConsoleController {
+    private final SearchProperties props;
+
+    public ConsoleController(SearchProperties props) {
+        this.props = props;
+    }
+
     @GetMapping("/console")
     public ResponseEntity<Void> console() {
-        return ResponseEntity.status(HttpStatus.FOUND).location(URI.create("/console/index.html")).build();
+        String base = props.getBasePath() == null ? "" : props.getBasePath().trim();
+        while (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        if (!base.isEmpty() && !base.startsWith("/")) {
+            base = "/" + base;
+        }
+        return ResponseEntity.status(HttpStatus.FOUND)
+                .location(URI.create(base + "/console/index.html")).build();
     }
 }
