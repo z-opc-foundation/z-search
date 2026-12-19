@@ -4,7 +4,7 @@
 零外部中间件依赖：倒排索引、BM25 打分、词典、聚合、持久化全部在本进程内完成，单个可执行 jar 即可运行。
 
 > 定位：单节点、轻量、可完全自主掌控的站内搜索/日志检索/文档检索内核。
-> 当前不提供分布式集群、分片路由、副本同步与 scroll（详见[边界与路线](#边界与路线)）。
+> 当前不提供分布式集群、分片路由与副本同步（详见[边界与路线](#边界与路线)）；支持 `search_after` 与 `scroll` 深度分页。
 
 ## 模块
 
@@ -110,7 +110,9 @@ curl -X POST http://localhost:8891/books/_search -H 'Content-Type: application/j
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET`/`POST` | `/{index}/_search`、`/_search` | 查询；支持请求体或 URL 参数 `q`、`size`、`from`、`sort`、`_source`、`min_score`、`track_total_hits` |
+| `GET`/`POST` | `/{index}/_search`、`/_search` | 查询；支持请求体或 URL 参数 `q`、`size`、`from`、`sort`、`_source`、`min_score`、`track_total_hits`、`search_after`、`scroll` |
+| `GET`/`POST` | `/_search/scroll` | 继续滚动（`scroll_id` + `scroll` 时长），返回下一页与更新后的 `_scroll_id` |
+| `DELETE` | `/_search/scroll`、`/_search/scroll/{scrollId}` | 清理滚动游标（`scroll_id` 可为 `_all`） |
 | `GET`/`POST` | `/{index}/_count`、`/_count` | 计数，支持 `q` 或请求体 `query` |
 | `GET`/`POST` | `/{index}/_analyze`、`/_analyze` | 查看分词结果（`field` / `analyzer` / `text`） |
 | `GET` | `/{index}/_aliases`、`/_aliases` | 查看别名 |
@@ -121,6 +123,10 @@ curl -X POST http://localhost:8891/books/_search -H 'Content-Type: application/j
 `query_string` / `q` 支持：`field:value`、引号短语、`AND`/`OR`/`NOT`、括号、`field:(a OR b)` 字段分组、通配符、比较符 `>` `<` `>=` `<=`、`field^boost`、`*:*`。
 
 **排序与分页**：`sort` 支持字符串（`price:asc`）、列表和对象写法（`{"price":{"order":"desc","missing":"_first"}}`），`_score`、`_doc` 和任意字段；`from + size` 受 `max_result_window`（默认 10000）限制。
+
+**深度分页**：
+- `search_after`：配合显式 `sort` 翻页，从命中的 `sort` 数组值之后继续取下一页（不占用 `max_result_window`）；
+- `scroll`：搜索请求带 `scroll=1m` 时返回 `_scroll_id`，后续调用 `/_search/scroll` 分页遍历快照式结果；游标带 TTL（`ms`/`s`/`m`/`h`，默认 60s），过期自动清理，也可用 `DELETE /_search/scroll` 主动释放。
 
 **高亮**：`highlight.fields`（支持 `*`）、`pre_tags`/`post_tags`（全局或字段级）、`fragment_size`、`number_of_fragments`、`require_field_match`。
 
@@ -178,10 +184,10 @@ mvn -o clean package       # 产出 z-search-admin/target/z-search-admin-1.0.0.j
 
 当前明确**不提供**：
 - 多节点集群、分片分配、副本与故障转移（`number_of_shards` 仅作为兼容字段保留，实际单索引单分片）
-- scroll / search_after 深度分页、`nested` 独立文档模型、painless 脚本、自定义插件
+- `nested` 独立文档模型、painless 脚本、自定义插件
 - 认证授权体系（仅可选的单 API Key 前置校验）；生产部署请置于内网或网关之后并启用 `Z_SEARCH_API_KEY`
 
-后续可扩展方向：更多分析器（拼音、停用词、stemmer）、search_after、索引快照/备份、向量字段与混合检索、只读副本。
+后续可扩展方向：更多分析器（拼音、停用词、stemmer）、索引快照/备份、向量字段与混合检索、只读副本、多节点集群与分片路由。
 
 ## License
 

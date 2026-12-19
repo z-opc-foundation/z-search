@@ -101,12 +101,35 @@ public final class SearchExecutor {
             }
         }
         totalHits = matched.size();
-        if (from + size > maxWindow && size > 0) {
+        boolean bypassWindow = Boolean.TRUE.equals(req.get("_scroll_bypass_window"));
+        if (!bypassWindow && from + size > maxWindow && size > 0) {
             throw SearchException.badRequest("Result window is too large, from + size must be less than or equal to: ["
                     + maxWindow + "] but was [" + (from + size) + "]. See the scroll api for a more efficient way to request large data sets.");
         }
         boolean hasScoreSort = sortSpecs.isEmpty() || sortSpecs.stream().anyMatch(s -> "_score".equals(s.field));
         matched.sort(comparator(sortSpecs));
+
+        Object searchAfterRaw = req.get("search_after");
+        if (searchAfterRaw != null) {
+            if (sortSpecs.isEmpty()) {
+                throw SearchException.badRequest("search_after 需要显式 sort（建议追加唯一字段作为 tie-breaker）");
+            }
+            if (!(searchAfterRaw instanceof List)) {
+                throw SearchException.badRequest("search_after 必须是数组");
+            }
+            List<?> searchAfter = (List<?>) searchAfterRaw;
+            if (searchAfter.size() != sortSpecs.size()) {
+                throw SearchException.badRequest("search_after 长度(" + searchAfter.size()
+                        + ")必须等于 sort 字段数(" + sortSpecs.size() + ")");
+            }
+            List<ScoredDoc> after = new ArrayList<>();
+            for (ScoredDoc sd : matched) {
+                if (compareSortValues(sd.sortValues, searchAfter, sortSpecs) > 0) {
+                    after.add(sd);
+                }
+            }
+            matched = after;
+        }
 
         int pageStart = Math.min(from, matched.size());
         int pageEnd = Math.min(pageStart + size, matched.size());
@@ -291,6 +314,32 @@ public final class SearchExecutor {
             }
             return a.id.compareTo(b.id);
         };
+    }
+
+    /** 把文档的排序值与 search_after 游标比较，规则与 comparator 对排序字段的处理一致。 */
+    private static int compareSortValues(Object[] va, List<?> vb, List<SortSpec> specs) {
+        for (int i = 0; i < specs.size(); i++) {
+            SortSpec spec = specs.get(i);
+            Object a = va[i];
+            Object b = i < vb.size() ? vb.get(i) : null;
+            int c;
+            if (a == null && b == null) {
+                c = 0;
+            } else if (a == null) {
+                c = spec.missingFirst ? -1 : 1;
+            } else if (b == null) {
+                c = spec.missingFirst ? 1 : -1;
+            } else {
+                c = compareValues(a, b);
+                if (!spec.asc) {
+                    c = -c;
+                }
+            }
+            if (c != 0) {
+                return c;
+            }
+        }
+        return 0;
     }
 
     private static Object sortValue(ScoredDoc sd, SortSpec spec) {

@@ -203,7 +203,41 @@ public class SearchRestController {
     public Map<String, Object> search(@PathVariable(required = false) String index,
                                       @RequestBody(required = false) Map<String, Object> body,
                                       @RequestParam MultiValueMap<String, String> params) {
-        return engine.search(index, buildRequest(body, params));
+        Map<String, Object> request = buildRequest(body, params);
+        String scroll = first(params, "scroll");
+        if (scroll == null && body != null && body.get("scroll") != null) {
+            scroll = String.valueOf(body.get("scroll"));
+        }
+        if (scroll != null && !scroll.isBlank()) {
+            request.remove("scroll");
+            return engine.searchScroll(index == null ? "*" : index, request, scroll);
+        }
+        return engine.search(index, request);
+    }
+
+    @RequestMapping(value = "/_search/scroll", method = {RequestMethod.GET, RequestMethod.POST})
+    public Map<String, Object> scroll(@RequestBody(required = false) Map<String, Object> body) {
+        if (body == null) {
+            throw SearchException.badRequest("scroll 请求体不能为空");
+        }
+        Object id = body.get("scroll_id") != null ? body.get("scroll_id") : body.get("scrollId");
+        Object scroll = body.get("scroll");
+        return engine.continueScroll(id == null ? null : String.valueOf(id),
+                scroll == null ? null : String.valueOf(scroll));
+    }
+
+    @DeleteMapping({"/_search/scroll", "/_search/scroll/{scrollId}"})
+    public Map<String, Object> clearScroll(@PathVariable(required = false) String scrollId,
+                                           @RequestBody(required = false) Map<String, Object> body) {
+        String id = scrollId;
+        if (id == null && body != null) {
+            Object v = body.get("scroll_id") != null ? body.get("scroll_id") : body.get("scrollId");
+            id = v == null ? null : String.valueOf(v);
+        }
+        if (id == null || id.isBlank()) {
+            id = "_all";
+        }
+        return engine.clearScroll(id);
     }
 
     @RequestMapping(value = {"/_count", "/{index}/_count"}, method = {RequestMethod.GET, RequestMethod.POST})

@@ -49,6 +49,7 @@ public class SearchEngine {
     private final Path dataDir;
     private final ObjectMapper mapper = new ObjectMapper();
     private final ConcurrentHashMap<String, IndexHolder> indices = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ScrollCursor> scrolls = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Set<String>> aliases = new ConcurrentHashMap<>();
     private final AtomicLong searchCount = new AtomicLong();
     private final AtomicLong indexedCount = new AtomicLong();
@@ -848,6 +849,135 @@ public class SearchEngine {
             return out;
         } catch (IllegalArgumentException e) {
             throw SearchException.badRequest(e.getMessage());
+        }
+    }
+
+    // ---------------- scroll ----------------
+
+    private static final class ScrollCursor {
+        final String indexExpr;
+        final Map<String, Object> baseRequest;
+        final int pageSize;
+        int nextFrom;
+        long expiresAt;
+        long ttlMillis;
+
+        ScrollCursor(String indexExpr, Map<String, Object> baseRequest, int pageSize, long ttlMillis) {
+            this.indexExpr = indexExpr;
+            this.baseRequest = baseRequest;
+            this.pageSize = pageSize;
+            this.ttlMillis = ttlMillis;
+            this.nextFrom = pageSize;
+            this.expiresAt = System.currentTimeMillis() + ttlMillis;
+        }
+    }
+
+    /**
+     * 带 scroll 的检索：返回首批结果与 _scroll_id。scroll 游标记录查询与偏移，
+     * 后续用 {@link #continueScroll(String, String)} 翻页（绕过 max_result_window）。
+     */
+    public Map<String, Object> searchScroll(String indexExpr, Map<String, Object> request, String scroll) {
+        cleanupExpiredScrolls();
+        long ttl = parseScrollTtl(scroll);
+        Map<String, Object> req = request == null ? new LinkedHashMap<>() : new LinkedHashMap<>(request);
+        req.remove("scroll");
+        int size = intValOr(req.get("size"), 10);
+        if (size <= 0) {
+            throw SearchException.badRequest("scroll 的 size 必须为正");
+        }
+        req.put("from", 0);
+        req.put("size", size);
+        req.put("_scroll_bypass_window", true);
+        Map<String, Object> out = search(indexExpr, req);
+        String id = "zscroll-" + UUID.randomUUID();
+        scrolls.put(id, new ScrollCursor(indexExpr, req, size, ttl));
+        out.put("_scroll_id", id);
+        return out;
+    }
+
+    public Map<String, Object> continueScroll(String scrollId, String scroll) {
+        cleanupExpiredScrolls();
+        if (scrollId == null || scrollId.isBlank()) {
+            throw SearchException.badRequest("缺少 scroll_id");
+        }
+        ScrollCursor cursor = scrolls.get(scrollId);
+        if (cursor == null) {
+            throw SearchException.badRequest("scroll_id 不存在或已过期: " + scrollId);
+        }
+        Map<String, Object> req = new LinkedHashMap<>(cursor.baseRequest);
+        synchronized (cursor) {
+            if (System.currentTimeMillis() > cursor.expiresAt) {
+                scrolls.remove(scrollId);
+                throw SearchException.badRequest("scroll_id 已过期: " + scrollId);
+            }
+            req.put("from", cursor.nextFrom);
+            req.put("size", cursor.pageSize);
+            req.put("_scroll_bypass_window", true);
+            cursor.nextFrom += cursor.pageSize;
+            long ttl = scroll == null || scroll.isBlank() ? cursor.ttlMillis : parseScrollTtl(scroll);
+            cursor.ttlMillis = ttl;
+            cursor.expiresAt = System.currentTimeMillis() + ttl;
+        }
+        Map<String, Object> out = search(cursor.indexExpr, req);
+        List<?> hits = out.get("hits") instanceof Map
+                ? (List<?>) ((Map<?, ?>) out.get("hits")).get("hits") : null;
+        if (hits == null || hits.isEmpty()) {
+            scrolls.remove(scrollId);
+        }
+        out.put("_scroll_id", scrollId);
+        return out;
+    }
+
+    public Map<String, Object> clearScroll(String scrollId) {
+        int freed = 0;
+        if ("_all".equals(scrollId)) {
+            freed = scrolls.size();
+            scrolls.clear();
+        } else if (scrollId != null && scrolls.remove(scrollId) != null) {
+            freed = 1;
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("succeeded", true);
+        out.put("num_freed", freed);
+        return out;
+    }
+
+    private void cleanupExpiredScrolls() {
+        long now = System.currentTimeMillis();
+        scrolls.entrySet().removeIf(e -> now > e.getValue().expiresAt);
+    }
+
+    static long parseScrollTtl(String scroll) {
+        if (scroll == null || scroll.isBlank()) {
+            return 60_000L;
+        }
+        String s = scroll.trim().toLowerCase();
+        try {
+            if (s.endsWith("ms")) {
+                return Math.max(1000L, Long.parseLong(s.substring(0, s.length() - 2)));
+            }
+            if (s.endsWith("s")) {
+                return Math.max(1000L, Long.parseLong(s.substring(0, s.length() - 1)) * 1000L);
+            }
+            if (s.endsWith("m")) {
+                return Math.max(1000L, Long.parseLong(s.substring(0, s.length() - 1)) * 60_000L);
+            }
+            if (s.endsWith("h")) {
+                return Math.max(1000L, Long.parseLong(s.substring(0, s.length() - 1)) * 3_600_000L);
+            }
+            return Math.max(1000L, Long.parseLong(s));
+        } catch (NumberFormatException e) {
+            throw SearchException.badRequest("scroll TTL 格式非法（如 1m / 30s / 500ms）: " + scroll);
+        }
+    }
+
+    private static int intValOr(Object v, int fallback) {
+        if (v instanceof Number) return ((Number) v).intValue();
+        if (v == null) return fallback;
+        try {
+            return Integer.parseInt(String.valueOf(v).trim());
+        } catch (NumberFormatException e) {
+            return fallback;
         }
     }
 
