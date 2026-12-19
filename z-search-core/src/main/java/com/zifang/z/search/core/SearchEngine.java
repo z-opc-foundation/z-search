@@ -106,26 +106,32 @@ public class SearchEngine {
                     continue;
                 }
                 String name = dir.getFileName().toString();
-                Map<String, Object> metaMap = mapper.readValue(meta.toFile(), MAP_TYPE);
-                Map<String, Object> mappingMap = metaMap.get("mapping") instanceof Map
-                        ? castMap(metaMap.get("mapping")) : new LinkedHashMap<>();
-                Map<String, Object> settings = metaMap.get("settings") instanceof Map
-                        ? castMap(metaMap.get("settings")) : new LinkedHashMap<>();
-                IndexData data = new IndexData(name, IndexMapping.fromMap(mappingMap), settings);
-                replayTranslog(dir.resolve("translog.jsonl"), data);
-                IndexHolder holder = new IndexHolder(name, dir, data);
-                holder.translog = openTranslog(dir.resolve("translog.jsonl"));
-                long lines = 0;
-                if (Files.isRegularFile(dir.resolve("translog.jsonl"))) {
-                    try (Stream<String> ls = Files.lines(dir.resolve("translog.jsonl"))) {
-                        lines = ls.filter(l -> !l.isBlank()).count();
-                    }
-                }
-                holder.translogOps = lines;
+                IndexHolder holder = loadIndexDir(name, dir);
                 indices.put(name, holder);
-                log.info("loaded index [{}] docs={} fields={}", name, data.getDocs().size(), data.getMapping().getFields().size());
+                log.info("loaded index [{}] docs={} fields={}", name,
+                        holder.data.getDocs().size(), holder.data.getMapping().getFields().size());
             }
         }
+    }
+
+    private IndexHolder loadIndexDir(String name, Path dir) throws IOException {
+        Map<String, Object> metaMap = mapper.readValue(dir.resolve("meta.json").toFile(), MAP_TYPE);
+        Map<String, Object> mappingMap = metaMap.get("mapping") instanceof Map
+                ? castMap(metaMap.get("mapping")) : new LinkedHashMap<>();
+        Map<String, Object> settings = metaMap.get("settings") instanceof Map
+                ? castMap(metaMap.get("settings")) : new LinkedHashMap<>();
+        IndexData data = new IndexData(name, IndexMapping.fromMap(mappingMap), settings);
+        replayTranslog(dir.resolve("translog.jsonl"), data);
+        IndexHolder holder = new IndexHolder(name, dir, data);
+        holder.translog = openTranslog(dir.resolve("translog.jsonl"));
+        long lines = 0;
+        if (Files.isRegularFile(dir.resolve("translog.jsonl"))) {
+            try (Stream<String> ls = Files.lines(dir.resolve("translog.jsonl"))) {
+                lines = ls.filter(l -> !l.isBlank()).count();
+            }
+        }
+        holder.translogOps = lines;
+        return holder;
     }
 
     private void replayTranslog(Path file, IndexData data) {
@@ -1501,6 +1507,238 @@ public class SearchEngine {
     @SuppressWarnings("unchecked")
     private static Map<String, Object> castMap(Object o) {
         return (Map<String, Object>) o;
+    }
+
+    // ---------------- snapshots ----------------
+
+    private Path snapshotsDir() {
+        return dataDir.resolve("_snapshots");
+    }
+
+    private static void validateSnapshotName(String name) {
+        if (name == null || name.isEmpty()) {
+            throw SearchException.badRequest("快照名不能为空");
+        }
+        if (name.length() > 128 || !name.matches("[A-Za-z0-9][A-Za-z0-9._-]*")) {
+            throw SearchException.badRequest("非法快照名: " + name);
+        }
+    }
+
+    private List<String> snapshotTargetIndices(String expr) {
+        if (expr == null || expr.isBlank() || "*".equals(expr.trim())) {
+            List<String> all = new ArrayList<>(indices.keySet());
+            Collections.sort(all);
+            return all;
+        }
+        List<String> out = new ArrayList<>();
+        for (String part : expr.split(",")) {
+            String p = part.trim();
+            if (p.isEmpty()) continue;
+            if ("*".equals(p)) {
+                List<String> all = new ArrayList<>(indices.keySet());
+                Collections.sort(all);
+                for (String n : all) if (!out.contains(n)) out.add(n);
+                continue;
+            }
+            for (String idx : resolveIndices(p, false)) {
+                if (!out.contains(idx)) out.add(idx);
+            }
+        }
+        return out;
+    }
+
+    /** 创建本地快照：复制所选索引的 meta.json 与 translog.jsonl（含刷盘）。 */
+    public synchronized Map<String, Object> snapshot(String name, String indicesExpr) {
+        validateSnapshotName(name);
+        List<String> targets = snapshotTargetIndices(indicesExpr);
+        if (targets.isEmpty()) {
+            throw SearchException.badRequest("没有可快照的索引");
+        }
+        Path root = snapshotsDir();
+        Path finalDir = root.resolve(name);
+        if (Files.exists(finalDir)) {
+            throw new SearchException(400, "snapshot_already_exists_exception", "快照 [" + name + "] 已存在");
+        }
+        Path tmp = root.resolve(".tmp-" + UUID.randomUUID());
+        try {
+            Files.createDirectories(tmp.resolve("indices"));
+            for (String idx : targets) {
+                IndexHolder h = indices.get(idx);
+                if (h == null) {
+                    throw SearchException.indexNotFound(idx);
+                }
+                h.lock.readLock().lock();
+                try {
+                    forceQuietly(h.translog);
+                    Path src = h.dir;
+                    Path dst = tmp.resolve("indices").resolve(idx);
+                    Files.createDirectories(dst);
+                    Files.copy(src.resolve("meta.json"), dst.resolve("meta.json"),
+                            StandardCopyOption.REPLACE_EXISTING);
+                    if (Files.isRegularFile(src.resolve("translog.jsonl"))) {
+                        Files.copy(src.resolve("translog.jsonl"), dst.resolve("translog.jsonl"),
+                                StandardCopyOption.REPLACE_EXISTING);
+                    } else {
+                        Files.createFile(dst.resolve("translog.jsonl"));
+                    }
+                } finally {
+                    h.lock.readLock().unlock();
+                }
+            }
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("snapshot", name);
+            meta.put("indices", targets);
+            meta.put("created_millis", System.currentTimeMillis());
+            meta.put("state", "SUCCESS");
+            Files.write(tmp.resolve("snapshot.json"),
+                    mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(meta));
+            try {
+                Files.move(tmp, finalDir, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException e) {
+                Files.move(tmp, finalDir);
+            }
+        } catch (IOException e) {
+            deleteRecursively(tmp);
+            throw new SearchException(500, "io_exception", "创建快照失败: " + e.getMessage(), e);
+        } catch (RuntimeException e) {
+            deleteRecursively(tmp);
+            throw e;
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("snapshot", name);
+        out.put("indices", targets);
+        out.put("accepted", true);
+        return out;
+    }
+
+    public synchronized Map<String, Object> listSnapshots() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        Path root = snapshotsDir();
+        if (Files.isDirectory(root)) {
+            try (Stream<Path> stream = Files.list(root)) {
+                List<Path> dirs = new ArrayList<>();
+                stream.filter(Files::isDirectory)
+                        .filter(p -> !p.getFileName().toString().startsWith("."))
+                        .forEach(dirs::add);
+                dirs.sort(Comparator.comparing(p -> p.getFileName().toString()));
+                for (Path dir : dirs) {
+                    Map<String, Object> meta = readSnapshotMeta(dir);
+                    if (meta != null) list.add(meta);
+                }
+            } catch (IOException e) {
+                throw new SearchException(500, "io_exception", "列出快照失败: " + e.getMessage(), e);
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("snapshots", list);
+        return out;
+    }
+
+    public synchronized Map<String, Object> getSnapshot(String name) {
+        validateSnapshotName(name);
+        Path dir = snapshotsDir().resolve(name);
+        Map<String, Object> meta = readSnapshotMeta(dir);
+        if (meta == null) {
+            throw new SearchException(404, "snapshot_missing_exception", "快照 [" + name + "] 不存在");
+        }
+        return meta;
+    }
+
+    public synchronized Map<String, Object> restoreSnapshot(String name, String indicesExpr,
+                                                             boolean overwrite) {
+        validateSnapshotName(name);
+        Path snapDir = snapshotsDir().resolve(name);
+        Map<String, Object> meta = readSnapshotMeta(snapDir);
+        if (meta == null) {
+            throw new SearchException(404, "snapshot_missing_exception", "快照 [" + name + "] 不存在");
+        }
+        List<String> available = new ArrayList<>();
+        if (meta.get("indices") instanceof List) {
+            for (Object o : (List<?>) meta.get("indices")) available.add(String.valueOf(o));
+        }
+        List<String> targets;
+        if (indicesExpr == null || indicesExpr.isBlank()) {
+            targets = available;
+        } else {
+            targets = new ArrayList<>();
+            for (String p : indicesExpr.split(",")) {
+                String idx = p.trim();
+                if (idx.isEmpty()) continue;
+                if (!available.contains(idx)) {
+                    throw SearchException.indexNotFound(idx);
+                }
+                targets.add(idx);
+            }
+        }
+        if (targets.isEmpty()) {
+            throw SearchException.badRequest("没有可恢复的索引");
+        }
+        List<String> restored = new ArrayList<>();
+        try {
+            for (String idx : targets) {
+                Path srcDir = snapDir.resolve("indices").resolve(idx);
+                if (!Files.isRegularFile(srcDir.resolve("meta.json"))) {
+                    throw new SearchException(500, "snapshot_corrupt_exception",
+                            "快照 [" + name + "] 缺少索引 [" + idx + "] 数据");
+                }
+                IndexHolder old = indices.get(idx);
+                if (old != null && !overwrite) {
+                    throw new SearchException(409, "resource_already_exists_exception",
+                            "索引 [" + idx + "] 已存在，恢复时需 overwrite=true");
+                }
+                if (old != null) {
+                    indices.remove(idx);
+                    old.lock.writeLock().lock();
+                    try {
+                        closeQuietly(old.translog);
+                        deleteRecursively(old.dir);
+                    } finally {
+                        old.lock.writeLock().unlock();
+                    }
+                }
+                Path dest = dataDir.resolve(idx);
+                Files.createDirectories(dest);
+                Files.copy(srcDir.resolve("meta.json"), dest.resolve("meta.json"),
+                        StandardCopyOption.REPLACE_EXISTING);
+                if (Files.isRegularFile(srcDir.resolve("translog.jsonl"))) {
+                    Files.copy(srcDir.resolve("translog.jsonl"), dest.resolve("translog.jsonl"),
+                            StandardCopyOption.REPLACE_EXISTING);
+                } else {
+                    Files.createFile(dest.resolve("translog.jsonl"));
+                }
+                indices.put(idx, loadIndexDir(idx, dest));
+                restored.add(idx);
+            }
+        } catch (IOException e) {
+            throw new SearchException(500, "io_exception", "恢复快照失败: " + e.getMessage(), e);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("snapshot", name);
+        out.put("indices", restored);
+        out.put("accepted", true);
+        return out;
+    }
+
+    public synchronized Map<String, Object> deleteSnapshot(String name) {
+        validateSnapshotName(name);
+        Path dir = snapshotsDir().resolve(name);
+        if (!Files.isDirectory(dir)) {
+            throw new SearchException(404, "snapshot_missing_exception", "快照 [" + name + "] 不存在");
+        }
+        deleteRecursively(dir);
+        return Map.of("acknowledged", true);
+    }
+
+    private Map<String, Object> readSnapshotMeta(Path dir) {
+        Path metaFile = dir.resolve("snapshot.json");
+        if (!Files.isRegularFile(metaFile)) {
+            return null;
+        }
+        try {
+            return mapper.readValue(metaFile.toFile(), MAP_TYPE);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     public synchronized void close() {

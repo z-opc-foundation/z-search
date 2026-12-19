@@ -92,6 +92,19 @@ curl -X POST http://localhost:8891/books/_search -H 'Content-Type: application/j
 | `GET`/`PUT` | `/{index}/_settings` | 查看 / 更新 settings |
 | `POST` | `/_refresh`、`/{index}/_refresh` | 刷盘（fsync translog） |
 
+### 快照与恢复（本地文件快照）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `PUT` | `/_snapshot/{name}` | 创建本地快照；可选 `?indices=a,b` 或请求体 `{"indices":"a,b"}`（默认全部索引） |
+| `GET` | `/_snapshot` | 列出快照（`snapshot` / `indices` / `created_millis` / `state`） |
+| `GET` | `/_snapshot/{name}` | 查看单个快照元数据 |
+| `POST` | `/_snapshot/{name}/_restore` | 从快照恢复索引；可选 `indices` / `overwrite: true`（已存在索引默认返回 409） |
+| `DELETE` | `/_snapshot/{name}` | 删除快照 |
+
+快照保存在 `dataDir/_snapshots/<name>/`（索引 `meta.json` + `translog.jsonl` 副本，写入时刷盘），
+创建过程先写临时目录再原子移动；恢复后自动重建倒排索引与文档状态。
+
 ### 文档
 
 | 方法 | 路径 | 说明 |
@@ -187,7 +200,7 @@ mvn -o clean package       # 产出 z-search-admin/target/z-search-admin-1.0.0.j
 - `nested` 独立文档模型、painless 脚本、自定义插件
 - 认证授权体系（仅可选的单 API Key 前置校验）；生产部署请置于内网或网关之后并启用 `Z_SEARCH_API_KEY`
 
-后续可扩展方向：更多分析器（拼音、停用词、stemmer）、索引快照/备份、向量字段与混合检索、只读副本、多节点集群与分片路由。
+后续可扩展方向：更多分析器（拼音、停用词、stemmer）、远端对象存储快照、向量字段与混合检索、只读副本、多节点集群与分片路由。
 
 ## License
 

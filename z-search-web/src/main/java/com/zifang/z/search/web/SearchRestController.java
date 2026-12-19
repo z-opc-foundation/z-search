@@ -84,6 +84,52 @@ public class SearchRestController {
         return ResponseEntity.ok().contentType(MediaType.TEXT_PLAIN).body(sb.toString());
     }
 
+    // ---------------- snapshot ----------------
+
+    @PutMapping("/_snapshot/{name}")
+    public Map<String, Object> createSnapshot(@PathVariable String name,
+                                              @RequestParam(required = false) String indices,
+                                              @RequestBody(required = false) Map<String, Object> body) {
+        String expr = indices;
+        if ((expr == null || expr.isBlank()) && body != null && body.get("indices") != null) {
+            expr = String.valueOf(body.get("indices"));
+        }
+        return engine.snapshot(name, expr);
+    }
+
+    @GetMapping("/_snapshot")
+    public Map<String, Object> listSnapshots() {
+        return engine.listSnapshots();
+    }
+
+    @GetMapping("/_snapshot/{name}")
+    public Map<String, Object> getSnapshot(@PathVariable String name) {
+        return engine.getSnapshot(name);
+    }
+
+    @PostMapping("/_snapshot/{name}/_restore")
+    public Map<String, Object> restoreSnapshot(@PathVariable String name,
+                                               @RequestParam(required = false) String indices,
+                                               @RequestParam(required = false, defaultValue = "false") boolean overwrite,
+                                               @RequestBody(required = false) Map<String, Object> body) {
+        String expr = indices;
+        boolean ow = overwrite;
+        if (body != null) {
+            if ((expr == null || expr.isBlank()) && body.get("indices") != null) {
+                expr = String.valueOf(body.get("indices"));
+            }
+            if (body.get("overwrite") != null) {
+                ow = Boolean.parseBoolean(String.valueOf(body.get("overwrite")));
+            }
+        }
+        return engine.restoreSnapshot(name, expr, ow);
+    }
+
+    @DeleteMapping("/_snapshot/{name}")
+    public Map<String, Object> deleteSnapshot(@PathVariable String name) {
+        return engine.deleteSnapshot(name);
+    }
+
     // ---------------- index admin ----------------
 
     @RequestMapping(value = "/{index}", method = RequestMethod.HEAD)
