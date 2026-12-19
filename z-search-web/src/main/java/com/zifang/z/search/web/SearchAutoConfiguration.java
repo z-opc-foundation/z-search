@@ -65,6 +65,26 @@ public class SearchAutoConfiguration {
     }
 
     @Bean
+    public IlmScheduler zSearchIlmScheduler(SearchEngine engine, SearchProperties props) {
+        return new IlmScheduler(engine, props.isIlmEnabled(), props.getIlmIntervalMs());
+    }
+
+    @Bean
+    public ReplicationClient zSearchReplicationClient(SearchEngine engine, SearchProperties props) {
+        return new ReplicationClient(engine.mapper(), props);
+    }
+
+    @Bean
+    public FilterRegistrationBean<ReplicationFilter> zSearchReplicationFilter(ReplicationClient client,
+                                                                              SearchEngine engine) {
+        FilterRegistrationBean<ReplicationFilter> reg =
+                new FilterRegistrationBean<>(new ReplicationFilter(client, engine.mapper()));
+        reg.addUrlPatterns("/*");
+        reg.setOrder(0);
+        return reg;
+    }
+
+    @Bean
     public FilterRegistrationBean<ApiKeyFilter> zSearchApiKeyFilter(SearchProperties props) {
         FilterRegistrationBean<ApiKeyFilter> reg = new FilterRegistrationBean<>(new ApiKeyFilter(props.getApiKey()));
         reg.addUrlPatterns("/*");

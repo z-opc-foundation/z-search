@@ -27,9 +27,11 @@ import java.util.UUID;
 @RestController
 public class SearchRestController {
     private final SearchEngine engine;
+    private final ReplicationClient replication;
 
-    public SearchRestController(SearchEngine engine) {
+    public SearchRestController(SearchEngine engine, ReplicationClient replication) {
         this.engine = engine;
+        this.replication = replication;
     }
 
     // ---------------- cluster / cat ----------------
@@ -41,7 +43,46 @@ public class SearchRestController {
 
     @GetMapping({"/_cluster/health", "/_cluster/health/{index}"})
     public Map<String, Object> clusterHealth(@PathVariable(required = false) String index) {
-        return engine.clusterHealth();
+        Map<String, Object> health = engine.clusterHealth();
+        if (replication.enabled()) {
+            List<Map<String, Object>> peers = replication.probePeers();
+            int up = 0;
+            for (Map<String, Object> p : peers) {
+                if (Boolean.TRUE.equals(p.get("reachable"))) {
+                    up++;
+                }
+            }
+            health.put("number_of_nodes", 1 + up);
+            health.put("number_of_data_nodes", 1 + up);
+            health.put("replication_peers", peers);
+            if (up < peers.size()) {
+                health.put("status", "yellow");
+            }
+        }
+        return health;
+    }
+
+    @GetMapping("/_cluster/nodes")
+    public Map<String, Object> clusterNodes() {
+        List<Map<String, Object>> nodes = new ArrayList<>();
+        Map<String, Object> local = new LinkedHashMap<>();
+        local.put("name", "z-search-node");
+        local.put("local", true);
+        local.put("reachable", true);
+        local.put("roles", List.of("master", "data", "ingest"));
+        nodes.add(local);
+        if (replication.enabled()) {
+            for (Map<String, Object> peer : replication.probePeers()) {
+                Map<String, Object> n = new LinkedHashMap<>(peer);
+                n.put("local", false);
+                nodes.add(n);
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("cluster_name", "z-search");
+        out.put("number_of_nodes", nodes.size());
+        out.put("nodes", nodes);
+        return out;
     }
 
     @GetMapping("/_cluster/stats")
@@ -337,6 +378,67 @@ public class SearchRestController {
     @PostMapping({"/_refresh", "/{index}/_refresh"})
     public Map<String, Object> refresh(@PathVariable(required = false) String index) {
         return engine.refresh(index == null ? "_all" : index);
+    }
+
+    // ---------------- ILM / rollover ----------------
+
+    @PutMapping("/_ilm/policy/{name}")
+    public Map<String, Object> putIlmPolicy(@PathVariable String name,
+                                            @RequestBody(required = false) Map<String, Object> body) {
+        return engine.ilm().putPolicy(name, body);
+    }
+
+    @GetMapping("/_ilm/policy")
+    public Map<String, Object> listIlmPolicies() {
+        return engine.ilm().listPolicies();
+    }
+
+    @GetMapping("/_ilm/policy/{name}")
+    public Map<String, Object> getIlmPolicy(@PathVariable String name) {
+        return engine.ilm().getPolicy(name);
+    }
+
+    @DeleteMapping("/_ilm/policy/{name}")
+    public Map<String, Object> deleteIlmPolicy(@PathVariable String name) {
+        return engine.ilm().deletePolicy(name);
+    }
+
+    @PostMapping("/_ilm/run")
+    public Map<String, Object> runIlm() {
+        return engine.ilm().run();
+    }
+
+    @GetMapping("/{index}/_ilm/explain")
+    public Map<String, Object> explainIlm(@PathVariable String index) {
+        return engine.ilm().explain(index);
+    }
+
+    @PostMapping("/{alias}/_rollover")
+    public Map<String, Object> rollover(@PathVariable String alias,
+                                        @RequestParam(name = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+                                        @RequestBody(required = false) Map<String, Object> body) {
+        return engine.rollover(alias, null, dryRun, extractRolloverConditions(body));
+    }
+
+    @PostMapping("/{alias}/_rollover/{newIndex}")
+    public Map<String, Object> rolloverTo(@PathVariable String alias, @PathVariable String newIndex,
+                                          @RequestParam(name = "dry_run", required = false, defaultValue = "false") boolean dryRun,
+                                          @RequestBody(required = false) Map<String, Object> body) {
+        return engine.rollover(alias, newIndex, dryRun, extractRolloverConditions(body));
+    }
+
+    private static Map<String, Object> extractRolloverConditions(Map<String, Object> body) {
+        if (body == null) {
+            return Map.of();
+        }
+        if (body.get("conditions") instanceof Map) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) body.get("conditions")).entrySet()) {
+                out.put(String.valueOf(e.getKey()), e.getValue());
+            }
+            return out;
+        }
+        return body;
     }
 
     // ---------------- helpers ----------------

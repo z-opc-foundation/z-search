@@ -55,6 +55,7 @@ public class SearchEngine {
     private final AtomicLong indexedCount = new AtomicLong();
     private final long startedAt = System.currentTimeMillis();
     private volatile boolean closed = false;
+    private final IndexLifecycleManager ilm;
 
     public static final class IndexHolder {
         public final String name;
@@ -63,6 +64,7 @@ public class SearchEngine {
         public volatile IndexData data;
         public FileChannel translog;
         public long translogOps;
+        public volatile long creationDateMillis;
 
         IndexHolder(String name, Path dir, IndexData data) {
             this.name = name;
@@ -83,6 +85,11 @@ public class SearchEngine {
         } catch (IOException e) {
             throw new SearchException(500, "io_exception", "初始化数据目录失败: " + e.getMessage(), e);
         }
+        this.ilm = new IndexLifecycleManager(this);
+    }
+
+    public IndexLifecycleManager ilm() {
+        return ilm;
     }
 
     public Path getDataDir() {
@@ -131,6 +138,9 @@ public class SearchEngine {
             }
         }
         holder.translogOps = lines;
+        holder.creationDateMillis = metaMap.get("creation_date") instanceof Number
+                ? ((Number) metaMap.get("creation_date")).longValue()
+                : Files.getLastModifiedTime(dir.resolve("meta.json")).toMillis();
         return holder;
     }
 
@@ -220,6 +230,7 @@ public class SearchEngine {
         try {
             Files.createDirectories(dir);
             IndexHolder holder = new IndexHolder(name, dir, data);
+            holder.creationDateMillis = System.currentTimeMillis();
             writeMeta(holder);
             holder.translog = openTranslog(dir.resolve("translog.jsonl"));
             indices.put(name, holder);
@@ -532,6 +543,7 @@ public class SearchEngine {
         String docId = id == null || id.isEmpty() ? UUID.randomUUID().toString() : id;
         h.lock.writeLock().lock();
         try {
+            ensureWritable(h);
             if (createOnly && h.data.getDocs().containsKey(docId)) {
                 throw SearchException.conflict("[" + docId + "]: version conflict, document already exists");
             }
@@ -599,6 +611,7 @@ public class SearchEngine {
         IndexHolder h = requireHolder(idx);
         h.lock.writeLock().lock();
         try {
+            ensureWritable(h);
             boolean removed = h.data.deleteDocument(id);
             if (!removed) {
                 Map<String, Object> res = new LinkedHashMap<>();
@@ -631,6 +644,7 @@ public class SearchEngine {
         Map<String, Object> upsert = body != null && body.get("upsert") instanceof Map ? castMap(body.get("upsert")) : null;
         h.lock.writeLock().lock();
         try {
+            ensureWritable(h);
             Map<String, Object> existing = h.data.getDocs().get(id);
             boolean existed = existing != null;
             Map<String, Object> merged;
@@ -713,6 +727,7 @@ public class SearchEngine {
                     IndexHolder h = requireHolder(index);
                     h.lock.writeLock().lock();
                     try {
+                        ensureWritable(h);
                         if ("create".equals(action) && h.data.getDocs().containsKey(effectiveId)) {
                             throw SearchException.conflict("[" + effectiveId + "]: version conflict, document already exists");
                         }
@@ -741,6 +756,7 @@ public class SearchEngine {
                     IndexHolder h = requireHolder(index);
                     h.lock.writeLock().lock();
                     try {
+                        ensureWritable(h);
                         Map<String, Object> existing = h.data.getDocs().get(effectiveId);
                         Object docRaw = body.get("doc");
                         Map<String, Object> doc = docRaw instanceof Map ? castMap(docRaw) : null;
@@ -780,6 +796,7 @@ public class SearchEngine {
                     IndexHolder h = requireHolder(index);
                     h.lock.writeLock().lock();
                     try {
+                        ensureWritable(h);
                         boolean removed = h.data.deleteDocument(effectiveId);
                         if (removed) {
                             appendTranslog(h, Map.of("op", "delete", "id", effectiveId), false);
@@ -1016,6 +1033,7 @@ public class SearchEngine {
             IndexHolder h = requireHolder(name);
             h.lock.writeLock().lock();
             try {
+                ensureWritable(h);
                 QueryNode node = QueryParser.parse(queryObj, h.data);
                 Set<Integer> docIds = node.evaluate(new EvalContext(h.data)).keySet();
                 for (Integer d : docIds) {
@@ -1181,6 +1199,98 @@ public class SearchEngine {
         return String.valueOf(raw);
     }
 
+    // ---------------- rollover / write block ----------------
+
+    public boolean aliasPointsOnlyTo(String alias, String index) {
+        Set<String> targets = aliases.get(alias);
+        return targets != null && targets.size() == 1 && targets.contains(index);
+    }
+
+    private void ensureWritable(IndexHolder h) {
+        if (IndexLifecycleManager.isWriteBlocked(h.data.getSettings())) {
+            throw new SearchException(403, "cluster_block_exception",
+                    "index [" + h.name + "] blocked by: [FORBIDDEN/8/index write (api)]");
+        }
+    }
+
+    /**
+     * 将写入别名滚动到新索引：新索引继承源索引 mapping/settings（去掉写阻断），
+     * 别名从旧索引切到新索引。conditions 为空表示无条件滚动。
+     */
+    public synchronized Map<String, Object> rollover(String alias, String newIndexName, boolean dryRun,
+                                                      Map<String, Object> conditions) {
+        if (alias == null || alias.isEmpty()) {
+            throw SearchException.badRequest("rollover alias 不能为空");
+        }
+        Set<String> targets = aliases.get(alias);
+        if (targets == null || targets.isEmpty()) {
+            throw SearchException.aliasNotFound(alias);
+        }
+        if (targets.size() > 1) {
+            throw SearchException.badRequest("rollover 别名 [" + alias + "] 指向多个索引，无法确定滚动源");
+        }
+        String oldIndex = targets.iterator().next();
+        IndexHolder src = requireHolder(oldIndex);
+        long now = System.currentTimeMillis();
+        Map<String, Object> requestConditions = conditions == null ? Map.of() : conditions;
+        IndexLifecycleManager.ConditionResult cr =
+                IndexLifecycleManager.evaluateRolloverConditions(src, requestConditions, now);
+        String targetName = (newIndexName == null || newIndexName.isBlank())
+                ? nextRolloverIndexName(alias, oldIndex) : newIndexName.trim();
+        validateIndexName(targetName);
+        boolean rolled = false;
+        if (cr.met && !dryRun) {
+            if (indices.containsKey(targetName)) {
+                throw SearchException.alreadyExists(targetName);
+            }
+            Map<String, Object> settingsCopy = new LinkedHashMap<>(src.data.getSettings());
+            settingsCopy.remove("index.blocks.write");
+            settingsCopy.remove("blocks.write");
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("settings", settingsCopy);
+            body.put("mappings", src.data.getMapping().toMap());
+            createIndex(targetName, body);
+            targets.clear();
+            targets.add(targetName);
+            saveAliases();
+            rolled = true;
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("acknowledged", rolled);
+        out.put("shards_acknowledged", rolled);
+        out.put("old_index", oldIndex);
+        out.put("new_index", targetName);
+        out.put("rolled_over", cr.met);
+        out.put("dry_run", dryRun);
+        if (!requestConditions.isEmpty()) {
+            out.put("conditions", cr.details);
+        }
+        return out;
+    }
+
+    private static String nextRolloverIndexName(String alias, String oldIndex) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^(.*?)(\\d+)$").matcher(oldIndex);
+        String base;
+        long num;
+        int width;
+        if (m.matches()) {
+            base = m.group(1);
+            String digits = m.group(2);
+            width = digits.length();
+            try {
+                num = Long.parseLong(digits) + 1;
+            } catch (NumberFormatException e) {
+                throw SearchException.badRequest("rollover 源索引序号过大: " + oldIndex);
+            }
+        } else {
+            base = oldIndex.equals(alias) ? alias + "-" : oldIndex + "-";
+            num = 1;
+            width = 6;
+        }
+        String next = String.format("%0" + width + "d", num);
+        return base + next;
+    }
+
     // ---------------- cluster / stats / cat ----------------
 
     public Map<String, Object> info() {
@@ -1197,7 +1307,8 @@ public class SearchEngine {
         out.put("capabilities", List.of(
                 "inverted-index", "bm25", "analysis", "query-dsl", "bool-query", "phrase-query", "fuzzy-query",
                 "highlight", "aggregations", "sorting", "pagination", "bulk", "aliases", "mapping",
-                "dynamic-mapping", "synonyms", "delete-by-query", "translog-persistence"));
+                "dynamic-mapping", "synonyms", "delete-by-query", "translog-persistence",
+                "ilm", "rollover", "snapshots"));
         return out;
     }
 
@@ -1344,6 +1455,7 @@ public class SearchEngine {
     private void writeMeta(IndexHolder h) {
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("name", h.name);
+        meta.put("creation_date", h.creationDateMillis);
         meta.put("mapping", h.data.getMapping().toMap());
         meta.put("settings", h.data.getSettings());
         try {
@@ -1358,6 +1470,7 @@ public class SearchEngine {
         // 动态映射可能已变化；比对文件内容可避免无谓写盘
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("name", h.name);
+        meta.put("creation_date", h.creationDateMillis);
         meta.put("mapping", h.data.getMapping().toMap());
         meta.put("settings", h.data.getSettings());
         try {

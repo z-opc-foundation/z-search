@@ -3,8 +3,8 @@
 自研 Java 17 全文检索与分析引擎，提供 Elasticsearch 风格的 REST API、Query DSL、聚合与内置控制台。
 零外部中间件依赖：倒排索引、BM25 打分、词典、聚合、持久化全部在本进程内完成，单个可执行 jar 即可运行。
 
-> 定位：单节点、轻量、可完全自主掌控的站内搜索/日志检索/文档检索内核。
-> 当前不提供分布式集群、分片路由与副本同步（详见[边界与路线](#边界与路线)）；支持 `search_after` 与 `scroll` 深度分页。
+> 定位：轻量、可完全自主掌控的站内搜索/日志检索/文档检索内核。
+> 支持 ILM 生命周期管理（rollover/readonly/delete）与主节点→副本节点的 HTTP 写复制；分片路由、共识与自动故障转移仍不提供（详见[边界与路线](#边界与路线)）；支持 `search_after` 与 `scroll` 深度分页。
 
 ## 模块
 
@@ -68,6 +68,11 @@ curl -X POST http://localhost:8891/books/_search -H 'Content-Type: application/j
 | `z-search.data-dir` | `Z_SEARCH_DATA_DIR` | `${user.home}/.z-search/data` | 索引数据目录 |
 | `z-search.api-key` | `Z_SEARCH_API_KEY` | 空（不鉴权） | 设置后要求请求头 `Authorization: ApiKey <key>` 或 `X-API-Key: <key>` |
 | `z-search.console-enabled` | — | `true` | 控制台开关配置项（控制台静态资源位于 admin 模块） |
+| `z-search.ilm.enabled` | `Z_SEARCH_ILM_ENABLED` | `true` | 是否启用 ILM 后台调度 |
+| `z-search.ilm.interval-ms` | `Z_SEARCH_ILM_INTERVAL_MS` | `60000` | ILM 后台调度间隔（毫秒，`0` 关闭） |
+| `z-search.replica-peers` | `Z_SEARCH_REPLICA_PEERS` | 空 | 副本节点基地址，逗号分隔（如 `http://node2:8891,http://node3:8891`） |
+| `z-search.replication-required` | `Z_SEARCH_REPLICATION_REQUIRED` | `false` | 副本推送失败时是否让写请求返回 503（默认尽力而为仅记日志） |
+| `z-search.replication-timeout-ms` | `Z_SEARCH_REPLICATION_TIMEOUT_MS` | `5000` | 副本推送/探活超时（毫秒） |
 
 > 设置 `Z_SEARCH_API_KEY` 时，`/console/**` 与 `/actuator/health` 豁免鉴权，避免页面本身无法打开。
 
@@ -104,6 +109,44 @@ curl -X POST http://localhost:8891/books/_search -H 'Content-Type: application/j
 
 快照保存在 `dataDir/_snapshots/<name>/`（索引 `meta.json` + `translog.jsonl` 副本，写入时刷盘），
 创建过程先写临时目录再原子移动；恢复后自动重建倒排索引与文档状态。
+
+### 索引生命周期（ILM）与 rollover
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `PUT` | `/_ilm/policy/{name}` | 创建/覆盖策略，请求体 `{"policy":{"phases":{...}}}` |
+| `GET` | `/_ilm/policy`、`/_ilm/policy/{name}` | 查看全部 / 单个策略（含 `version`、`modified_date`） |
+| `DELETE` | `/_ilm/policy/{name}` | 删除策略 |
+| `POST` | `/_ilm/run` | 立即执行一轮 ILM（返回 `executed`/`errors`） |
+| `GET` | `/{index}/_ilm/explain` | 查看索引受管状态、当前阶段、下一步动作与条件状态 |
+| `POST` | `/{alias}/_rollover`、`/{alias}/_rollover/{newIndex}` | 手动滚动（支持 `?dry_run=true` 与请求体条件 `max_docs` / `max_age`） |
+
+- 策略阶段支持 `hot`、`warm`、`cold`、`delete`，阶段 `min_age` 从索引 `creation_date` 起算，时长单位 `ms`/`s`/`m`/`h`/`d`。
+- 支持动作：`hot.rollover`（条件 `max_docs` / `max_age`，至少一个）、`warm`/`cold.readonly`（设置 `index.blocks.write=true` 并在写入/更新/删除/bulk/delete_by_query 处返回 403 `cluster_block_exception`）、`delete.delete`（删除索引并清理别名）。
+- 索引通过 settings `index.lifecycle.name` 绑定策略；需要自动/手动 rollover 时再配置 `index.lifecycle.rollover_alias`。别名需只指向当前索引，滚动后新索引继承 mapping/settings（移除写阻断），别名切到新索引；后续 tick 不会对旧索引重复滚动。
+- 示例：
+  ```bash
+  PUT /logs-000001  {"aliases":{"logs":{}},"mappings":{"properties":{"msg":{"type":"text"}}}}
+  PUT /logs-000001/_settings {"index.lifecycle.name":"logs_policy","index.lifecycle.rollover_alias":"logs"}
+  PUT /_ilm/policy/logs_policy {"policy":{"phases":{
+    "hot":{"actions":{"rollover":{"max_docs":100000}}},
+    "warm":{"min_age":"7d","actions":{"readonly":{}}},
+    "delete":{"min_age":"30d","actions":{"delete":{}}}
+  }}}
+  POST /logs/_rollover?dry_run=true {"max_docs":100000}
+  POST /_ilm/run
+  ```
+- 策略保存在 `dataDir/ilm_policies.json`，索引创建时间保存在各索引 `meta.json` 的 `creation_date`，重启后保留。
+
+### 副本复制与集群视图
+
+配置 `z-search.replica-peers` 后，本节点作为主节点把成功的写请求（索引/文档/bulk/别名/映射/设置/rollover 等）同步重放到各副本节点；搜索、计数、分析、刷新、快照与 `_ilm/run` 不转发。
+
+- 自动生成 ID 的 `POST /{index}/_doc` 会用响应里的 `_id` 改写为显式 `PUT /{index}/_doc/{id}` 再推副本，保证两端文档 ID 一致。
+- 转发请求携带 `X-Z-Search-Replicated: 1`，副本节点据此跳过再次转发，避免环路；副本节点也会校验 `Z_SEARCH_API_KEY`（若配置）。
+- 默认 `z-search.replication-required=false`：副本失败只记 WARN 日志，本地写入仍成功；设为 `true` 时写请求返回 503 `replication_failure`。
+- `GET /_cluster/health` 会探测副本可达性并更新 `number_of_nodes`/`number_of_data_nodes`，任一不可达时状态为 `yellow`；`GET /_cluster/nodes` 返回本地节点与副本节点列表（含 `reachable`、`name` 等）。
+- 边界：这是单向全量主→副本复制，不做分片路由、分布式一致性、自动故障切换与副本读分流；客户端读仍访问所连节点。
 
 ### 文档
 
@@ -160,6 +203,7 @@ curl -X POST http://localhost:8891/books/_search -H 'Content-Type: application/j
 
 ```
 z-search-core
+├── IndexLifecycleManager（ILM 策略持久化、阶段推进、rollover 条件与 explain）
 ├── analysis   AnalyzerRegistry / Token（分词 + 同义词）
 ├── mapping    FieldMapping / FieldType / IndexMapping / DateTimes（静态+动态 mapping）
 ├── index      FieldIndex（TreeMap 词典 + postings + positions + docValues）/ IndexData（文档、版本、字段索引）
@@ -169,6 +213,7 @@ z-search-core
 └── SearchEngine（CRUD、bulk、别名、统计、meta.json + translog.jsonl 持久化）
 
 z-search-web    SearchRestController / SearchAutoConfiguration / ApiKeyFilter / SearchExceptionHandler
+                ReplicationClient + ReplicationFilter（主→副本写推送） / IlmScheduler（ILM 定时推进）
 z-search-admin  ZSearchApplication / application.yml / static/console（零 CDN 单页控制台）
 ```
 
@@ -189,18 +234,21 @@ z-search-admin  ZSearchApplication / application.yml / static/console（零 CDN 
 ## 测试
 
 ```bash
-mvn -o clean test          # core 单测 + web 集成测试（随机端口 Tomcat + 临时数据目录） + API Key 过滤器单测
+mvn -o clean test          # core 单测 + web 集成测试（API/滚动快照深分页/ILM/副本复制/API Key）
 mvn -o clean package       # 产出 z-search-admin/target/z-search-admin-1.0.0.jar
 ```
 
 ## 边界与路线
 
 当前明确**不提供**：
-- 多节点集群、分片分配、副本与故障转移（`number_of_shards` 仅作为兼容字段保留，实际单索引单分片）
+- 分片路由/分片分配、多节点 Raft 共识、自动故障切换、分布式跨节点聚合与副本读分流（`number_of_shards` 仅作为兼容字段保留，实际单索引单分片）
+- 双向/自动断点续传复制（复制为写入时同步单向推送；主节点宕机后需人工切换读节点）
 - `nested` 独立文档模型、painless 脚本、自定义插件
 - 认证授权体系（仅可选的单 API Key 前置校验）；生产部署请置于内网或网关之后并启用 `Z_SEARCH_API_KEY`
 
-后续可扩展方向：更多分析器（拼音、停用词、stemmer）、远端对象存储快照、向量字段与混合检索、只读副本、多节点集群与分片路由。
+已提供：ILM 策略/rollover/readonly/delete 自动调度、主→副本 HTTP 写复制与 `_cluster/health`/`_cluster/nodes` 节点视图。
+
+后续可扩展方向：更多分析器（拼音、停用词、stemmer）、远端对象存储快照、向量字段与混合检索、分片路由与原生副本同步。
 
 ## License
 

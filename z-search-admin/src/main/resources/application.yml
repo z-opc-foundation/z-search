@@ -14,6 +14,12 @@ z-search:
   data-dir: ${Z_SEARCH_DATA_DIR:${user.home}/.z-search/data}
   api-key: ${Z_SEARCH_API_KEY:}
   console-enabled: true
+  ilm:
+    enabled: ${Z_SEARCH_ILM_ENABLED:true}
+    interval-ms: ${Z_SEARCH_ILM_INTERVAL_MS:60000}
+  replica-peers: ${Z_SEARCH_REPLICA_PEERS:}
+  replication-required: ${Z_SEARCH_REPLICATION_REQUIRED:false}
+  replication-timeout-ms: ${Z_SEARCH_REPLICATION_TIMEOUT_MS:5000}
 management:
   endpoints:
     web:
