@@ -52,6 +52,7 @@
     </modules>
 
     <properties>
+        <z-util.version>1.2.19</z-util.version>
         <revision>1.0.0</revision>
         <compile.version>17</compile.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

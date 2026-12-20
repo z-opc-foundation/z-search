@@ -1,6 +1,7 @@
 package com.zifang.z.search.web;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.zifang.util.core.lang.StringUtil;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -54,7 +55,7 @@ public class ReplicationClient {
                 }
             }
         }
-        this.apiKey = props.getApiKey() == null ? "" : props.getApiKey().trim();
+        this.apiKey = StringUtil.trimToEmpty(props.getApiKey());
         this.required = props.isReplicationRequired();
         this.timeoutMs = props.getReplicationTimeoutMs() <= 0 ? 5000L : props.getReplicationTimeoutMs();
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(timeoutMs)).build();

@@ -1,6 +1,7 @@
 package com.zifang.z.search.web;
 
 import org.springframework.http.HttpStatus;
+import com.zifang.util.core.lang.StringUtil;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -17,7 +18,7 @@ public class ConsoleController {
 
     @GetMapping("/console")
     public ResponseEntity<Void> console() {
-        String base = props.getBasePath() == null ? "" : props.getBasePath().trim();
+        String base = StringUtil.trimToEmpty(props.getBasePath());
         while (base.endsWith("/")) {
             base = base.substring(0, base.length() - 1);
         }
