@@ -5,3 +5,4 @@ target/
 .flattened-pom.xml
 logs/
 data/
+/.cache/
