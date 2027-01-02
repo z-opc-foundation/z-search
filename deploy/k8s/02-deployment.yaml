@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: z-search
+  namespace: z-search
+  labels:
+    app.kubernetes.io/name: z-search
+    app.kubernetes.io/part-of: z-opc-foundation
+spec:
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: z-search
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: z-search
+        app.kubernetes.io/part-of: z-opc-foundation
+    spec:
+      containers:
+        - name: z-search
+          image: z-search:20270102-bba534be5c
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8891
+              protocol: TCP
+          env:
+            - name: SERVER_PORT
+              value: "8891"
+            - name: Z_SEARCH_DATA_DIR
+              value: "/data/z-search"
+            - name: Z_SEARCH_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: z-search-secret
+                  key: api-key
+                  optional: true
+          startupProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8891
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8891
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8891
+            periodSeconds: 20
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data/z-search
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: z-search-data

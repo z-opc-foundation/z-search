@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: z-search-data
+  namespace: z-search
+  labels:
+    app.kubernetes.io/name: z-search
+    app.kubernetes.io/part-of: z-opc-foundation
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
